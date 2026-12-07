@@ -34,7 +34,7 @@ const ENABLE_THINKING_MODE = true; // Set to true to enable chat_template_kwargs
 // doesn't understand it can cause a strict-schema 400. Add/remove as needed.
 const THINKING_CAPABLE_MODELS = [
   'moonshotai/kimi-k2.7-code',
-  'z-ai/glm-5.2',
+  'z-ai/glm-5.4',
   'qwen/qwen3-next-80b-a3b-thinking',
   'deepseek-ai/deepseek-v3.2',
   'deepseek-ai/deepseek-v4-pro'
@@ -46,7 +46,7 @@ const MODEL_MAPPING = {
   'stepfun': 'stepfun-ai/step-5-preview',
   'mistral': 'mistralai/mistral-large-4-1t-a52b',
   'deepseek': 'deepseek-ai/deepseek-v4.1-flash',
-  'glm': 'z-ai/glm-5.3-flash',
+  'glm': 'z-ai/glm-5.4',
   'minimax': 'minimaxai/minimax-m3.1-flash',
   'gemini-pro': 'qwen/qwen3-next-80b-a3b-thinking'
 };
