@@ -6,41 +6,17 @@ const axios = require('axios');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// Middleware with increased payload limits
 app.use(cors());
 app.use(express.json({ limit: '500mb' }));
 app.use(express.urlencoded({ limit: '500mb', extended: true }));
 
-// Increase max HTTP header size (helps with large requests)
-app.use((req, res, next) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-  next();
-});
-
-// NVIDIA NIM API configuration
 const NIM_API_BASE = process.env.NIM_API_BASE || 'https://integrate.api.nvidia.com/v1';
 const NIM_API_KEY = process.env.NIM_API_KEY;
 
-// 🔥 REASONING DISPLAY TOGGLE - Shows/hides reasoning in output
-const SHOW_REASONING = false; // Set to true to show reasoning with <think> tags
+const SHOW_REASONING = true;       // show reasoning inside <think> tags
+const ENABLE_THINKING_MODE = true; // request thinking from the model
+const HEARTBEAT_MS = 15000;
 
-// 🔥 THINKING MODE TOGGLE - Enables thinking for specific models that support it
-const ENABLE_THINKING_MODE = true; // Set to true to enable chat_template_kwargs thinking parameter
-
-// Models known to support the chat_template_kwargs.thinking switch.
-// Not every NIM-hosted model implements this — sending it to a model that
-// doesn't understand it can cause a strict-schema 400. Add/remove as needed.
-const THINKING_CAPABLE_MODELS = [
-  'moonshotai/kimi-k2.7-code',
-  'z-ai/glm-5.4',
-  'qwen/qwen3-next-80b-a3b-thinking',
-  'deepseek-ai/deepseek-v3.2',
-  'deepseek-ai/deepseek-v4-pro'
-];
-
-// Model mapping (adjust based on available NIM models)
 const MODEL_MAPPING = {
   'kimi': 'moonshotai/kimi-k3.1-pro',
   'stepfun': 'stepfun-ai/step-5-preview',
@@ -51,237 +27,194 @@ const MODEL_MAPPING = {
   'gemini-pro': 'qwen/qwen3-next-80b-a3b-thinking'
 };
 
-// Health check endpoint
+// Thinking is requested for these; a 400 triggers one retry without it
+const THINKING_CAPABLE_MODELS = [
+  ...Object.values(MODEL_MAPPING),
+  'moonshotai/kimi-k2.7-code',
+  'deepseek-ai/deepseek-v3.2',
+  'deepseek-ai/deepseek-v4-pro'
+];
+
 app.get('/health', (req, res) => {
   res.json({
     status: 'ok',
     service: 'OpenAI to NVIDIA NIM Proxy',
     reasoning_display: SHOW_REASONING,
-    thinking_mode: ENABLE_THINKING_MODE,
-    payload_limit: '500mb'
+    thinking_mode: ENABLE_THINKING_MODE
   });
 });
 
-// List models endpoint (OpenAI compatible)
 app.get('/v1/models', (req, res) => {
-  const models = Object.keys(MODEL_MAPPING).map(model => ({
-    id: model,
-    object: 'model',
-    created: Date.now(),
-    owned_by: 'nvidia-nim-proxy'
-  }));
-
   res.json({
     object: 'list',
-    data: models
+    data: Object.keys(MODEL_MAPPING).map(id => ({
+      id,
+      object: 'model',
+      created: Math.floor(Date.now() / 1000),
+      owned_by: 'nvidia-nim-proxy'
+    }))
   });
 });
 
-// Chat completions endpoint (main proxy)
 app.post('/v1/chat/completions', async (req, res) => {
+  const { model, messages, temperature, max_tokens, stream } = req.body;
+  const abort = new AbortController();
+  let heartbeat;
+
+  res.on('close', () => {
+    clearInterval(heartbeat);
+    abort.abort();
+  });
+
   try {
-    const { model, messages, temperature, max_tokens, stream } = req.body;
+    if (stream) {
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders();
 
-    // Smart model selection with fallback
-    let nimModel = MODEL_MAPPING[model];
-    if (!nimModel) {
-      try {
-        const probe = await axios.post(`${NIM_API_BASE}/chat/completions`, {
-          model: model,
-          messages: [{ role: 'user', content: 'test' }],
-          max_tokens: 1
-        }, {
-          headers: { 'Authorization': `Bearer ${NIM_API_KEY}`, 'Content-Type': 'application/json' },
-          validateStatus: (status) => status < 500,
-          maxBodyLength: Infinity,
-          maxContentLength: Infinity
-        });
-        if (probe.status >= 200 && probe.status < 300) {
-          nimModel = model;
-        }
-      } catch (e) {}
-
-      if (!nimModel) {
-        const modelLower = model.toLowerCase();
-        if (modelLower.includes('gpt-4') || modelLower.includes('claude-opus') || modelLower.includes('405b')) {
-          nimModel = 'meta/llama-3.1-405b-instruct';
-        } else if (modelLower.includes('claude') || modelLower.includes('gemini') || modelLower.includes('70b')) {
-          nimModel = 'meta/llama-3.1-70b-instruct';
-        } else {
-          nimModel = 'meta/llama-3.1-8b-instruct';
-        }
-      }
+      // A real data chunk, because some frontends ignore SSE comments
+      const ping = () => res.write(`data: ${JSON.stringify({
+        id: 'chatcmpl-keepalive',
+        object: 'chat.completion.chunk',
+        created: Math.floor(Date.now() / 1000),
+        model,
+        choices: [{ index: 0, delta: { content: '' }, finish_reason: null }]
+      })}\n\n`);
+      ping();
+      heartbeat = setInterval(ping, HEARTBEAT_MS);
     }
 
-    // Only attach chat_template_kwargs for models that actually support it
-    const supportsThinking = ENABLE_THINKING_MODE && THINKING_CAPABLE_MODELS.includes(nimModel);
-
-    // Transform OpenAI request to NIM format.
-    // NOTE: axios has no concept of "extra_body" (that's an OpenAI-SDK-only
-    // convenience). Extra fields must be merged directly into the top-level
-    // request object, or NIM's stricter backends will reject the whole
-    // request with a 400.
-    const nimRequest = {
+    const nimModel = MODEL_MAPPING[model] || model;
+    const request = {
       model: nimModel,
-      messages: messages,
-      temperature: temperature || 0.85,
+      messages,
+      temperature: temperature ?? 0.85,
       max_tokens: max_tokens || 9024,
-      stream: stream || false,
-      ...(supportsThinking ? { chat_template_kwargs: { thinking: true } } : {})
+      stream: !!stream
     };
-
-    // Make request to NVIDIA NIM API with increased limits
-    const response = await axios.post(`${NIM_API_BASE}/chat/completions`, nimRequest, {
-      headers: {
-        'Authorization': `Bearer ${NIM_API_KEY}`,
-        'Content-Type': 'application/json'
-      },
+    const send = body => axios.post(`${NIM_API_BASE}/chat/completions`, body, {
+      headers: { Authorization: `Bearer ${NIM_API_KEY}` },
       responseType: stream ? 'stream' : 'json',
       maxBodyLength: Infinity,
       maxContentLength: Infinity,
-      timeout: 6000000 // 30 seconds — adjust this threshold as needed
+      timeout: 6000000,
+      signal: abort.signal
     });
 
-    if (stream) {
-      // Handle streaming response with reasoning
-      res.setHeader('Content-Type', 'text/event-stream');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.setHeader('Connection', 'keep-alive');
-
-      let buffer = '';
-      let reasoningStarted = false;
-
-      response.data.on('data', (chunk) => {
-        buffer += chunk.toString();
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-
-        lines.forEach(line => {
-          if (line.startsWith('data: ')) {
-            if (line.includes('[DONE]')) {
-              res.write(line + '\n');
-              return;
-            }
-
-            try {
-              const data = JSON.parse(line.slice(6));
-              if (data.choices?.[0]?.delta) {
-                const reasoning = data.choices[0].delta.reasoning_content;
-                const content = data.choices[0].delta.content;
-
-                if (SHOW_REASONING) {
-                  let combinedContent = '';
-
-                  if (reasoning && !reasoningStarted) {
-                    combinedContent = '<think>\n' + reasoning;
-                    reasoningStarted = true;
-                  } else if (reasoning) {
-                    combinedContent = reasoning;
-                  }
-
-                  if (content && reasoningStarted) {
-                    combinedContent += '</think>\n\n' + content;
-                    reasoningStarted = false;
-                  } else if (content) {
-                    combinedContent += content;
-                  }
-
-                  if (combinedContent) {
-                    data.choices[0].delta.content = combinedContent;
-                    delete data.choices[0].delta.reasoning_content;
-                  }
-                } else {
-                  if (content) {
-                    data.choices[0].delta.content = content;
-                  } else {
-                    data.choices[0].delta.content = '';
-                  }
-                  delete data.choices[0].delta.reasoning_content;
-                }
-              }
-              res.write(`data: ${JSON.stringify(data)}\n\n`);
-            } catch (e) {
-              res.write(line + '\n');
-            }
-          }
+    let response;
+    if (ENABLE_THINKING_MODE && THINKING_CAPABLE_MODELS.includes(nimModel)) {
+      try {
+        response = await send({
+          ...request,
+          chat_template_kwargs: { thinking: true, enable_thinking: true }
         });
-      });
-
-      response.data.on('end', () => res.end());
-      response.data.on('error', (err) => {
-        console.error('Stream error:', err);
-        res.end();
-      });
+      } catch (e) {
+        if (e.response?.status !== 400) throw e;
+        e.response.data?.destroy?.();
+        response = await send(request);
+      }
     } else {
-      // Transform NIM response to OpenAI format with reasoning
-      const openaiResponse = {
-        id: `chatcmpl-${Date.now()}`,
-        object: 'chat.completion',
-        created: Math.floor(Date.now() / 1000),
-        model: model,
-        choices: response.data.choices.map(choice => {
-          let fullContent = choice.message?.content || '';
-
-          if (SHOW_REASONING && choice.message?.reasoning_content) {
-            fullContent = '<think>\n' + choice.message.reasoning_content + '\n</think>\n\n' + fullContent;
-          }
-
-          return {
-            index: choice.index,
-            message: {
-              role: choice.message.role,
-              content: fullContent
-            },
-            finish_reason: choice.finish_reason
-          };
-        }),
-        usage: response.data.usage || {
-          prompt_tokens: 0,
-          completion_tokens: 0,
-          total_tokens: 0
-        }
-      };
-
-      res.json(openaiResponse);
+      response = await send(request);
     }
 
-  } catch (error) {
-    // Log the REAL error body from NIM, not just axios's generic message
-    console.error('Proxy error:', JSON.stringify(error.response?.data || error.message, null, 2));
+    if (!stream) {
+      const choices = response.data.choices.map(choice => {
+        const msg = choice.message || {};
+        const reasoning = msg.reasoning_content || msg.reasoning;
+        let content = msg.content || '';
+        if (SHOW_REASONING && reasoning) {
+          content = `<think>\n${reasoning}\n</think>\n\n${content}`;
+        }
+        const message = { role: msg.role, content };
+        if (msg.tool_calls) message.tool_calls = msg.tool_calls;
+        return { index: choice.index, message, finish_reason: choice.finish_reason };
+      });
+      return res.json({ ...response.data, model, choices });
+    }
 
-    // Distinguish timeouts (model likely degraded/unresponsive) from other failures
-    const isTimeout = error.code === 'ECONNABORTED';
-    const status = error.response?.status || (isTimeout ? 504 : 500);
-    const message = isTimeout
-      ? 'Network issues or rate limited — request timed out waiting for NIM'
-      : (error.response?.data?.error?.message || error.message || 'Internal server error');
+    let buffer = '';
+    let thinking = false;
+    response.data.setEncoding('utf8');
 
-    res.status(status).json({
-      error: {
-        message,
-        type: isTimeout ? 'timeout_error' : 'invalid_request_error',
-        code: status,
-        nim_detail: error.response?.data || null
+    response.data.on('data', chunk => {
+      buffer += chunk;
+      const lines = buffer.split('\n');
+      buffer = lines.pop();
+
+      for (const line of lines) {
+        if (!line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (payload === '[DONE]') {
+          res.write('data: [DONE]\n\n');
+          continue;
+        }
+        try {
+          const data = JSON.parse(payload);
+          const choice = data.choices?.[0];
+          if (choice?.delta) {
+            const delta = choice.delta;
+            const reasoning = delta.reasoning_content || delta.reasoning;
+            let out = '';
+            if (SHOW_REASONING && reasoning) {
+              if (!thinking) out += '<think>\n';
+              thinking = true;
+              out += reasoning;
+            }
+            if (thinking && (delta.content || delta.tool_calls || choice.finish_reason)) {
+              out += '\n</think>\n\n';
+              thinking = false;
+            }
+            delta.content = out + (delta.content || '');
+            delete delta.reasoning_content;
+            delete delta.reasoning;
+          }
+          res.write(`data: ${JSON.stringify(data)}\n\n`);
+        } catch (e) {
+          console.error('Bad SSE line:', line);
+        }
       }
     });
+
+    const finish = () => {
+      clearInterval(heartbeat);
+      res.end();
+    };
+    response.data.on('end', finish);
+    response.data.on('error', err => {
+      console.error('Stream error:', err.message);
+      finish();
+    });
+  } catch (error) {
+    clearInterval(heartbeat);
+
+    let detail = error.response?.data;
+    if (detail && typeof detail.on === 'function') {
+      let text = '';
+      try { for await (const c of detail) text += c; } catch (e) {}
+      detail = text;
+    }
+    console.error('Proxy error:', detail || error.message);
+
+    const status = error.response?.status || (error.code === 'ECONNABORTED' ? 504 : 500);
+    const body = { error: { message: error.message, code: status, nim_detail: detail || null } };
+
+    if (res.headersSent) {
+      res.write(`data: ${JSON.stringify(body)}\n\n`);
+      res.end();
+    } else {
+      res.status(status).json(body);
+    }
   }
 });
 
-// Catch-all for unsupported endpoints
 app.all('*', (req, res) => {
   res.status(404).json({
-    error: {
-      message: `Endpoint ${req.path} not found`,
-      type: 'invalid_request_error',
-      code: 404
-    }
+    error: { message: `Endpoint ${req.path} not found`, type: 'invalid_request_error', code: 404 }
   });
 });
 
 app.listen(PORT, () => {
   console.log(`OpenAI to NVIDIA NIM Proxy running on port ${PORT}`);
-  console.log(`Health check: http://localhost:${PORT}/health`);
-  console.log(`Payload limit: 500mb`);
   console.log(`Reasoning display: ${SHOW_REASONING ? 'ENABLED' : 'DISABLED'}`);
-  console.log(`Thinking mode: ${ENABLE_THINKING_MODE ? 'ENABLED' : 'DISABLED'}`);
 });
