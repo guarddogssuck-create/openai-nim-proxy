@@ -24,7 +24,7 @@ const MODEL_MAPPING = {
   'deepseek': 'deepseek-ai/deepseek-v4.1-flash',
   'glm': 'z-ai/glm-5.4',
   'minimax': 'minimaxai/minimax-m3.1-flash',
-  'gemini-pro': 'qwen/qwen3-next-80b-a3b-thinking'
+  'glmflash': 'z-ai/glm-5.3-flash'
 };
 
 // Thinking is requested for these; a 400 triggers one retry without it
