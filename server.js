@@ -13,7 +13,7 @@ app.use(express.urlencoded({ limit: '500mb', extended: true }));
 const NIM_API_BASE = process.env.NIM_API_BASE || 'https://integrate.api.nvidia.com/v1';
 const NIM_API_KEY = process.env.NIM_API_KEY;
 
-const SHOW_REASONING = true;       // show reasoning inside <think> tags
+const SHOW_REASONING = false;       // show reasoning inside <think> tags
 const ENABLE_THINKING_MODE = true; // request thinking from the model
 const HEARTBEAT_MS = 15000;
 
